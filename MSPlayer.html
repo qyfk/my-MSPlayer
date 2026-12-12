@@ -510,16 +510,43 @@ function parseAll(text, defaultBPM) {
   const tracks = {};
   let globalMaxSeconds = 0;
 
+  // 用 track 1 作为主时间轴累计 cumBeats（所有轨道 header 共享 BPM 变化）
+  const cumBeatsBySeg = []; // [{ cumBeatsStart, cumBeatsEnd }]
+
   for (const trackId in trackGroups) {
     const group = trackGroups[trackId];
     let cumSeconds = 0;
+    let cumBeats = 0;
     const tokens = [];
     const lineTimeline = [];
 
-    for (const rec of group) {
+    for (let segIdx = 0; segIdx < group.length; segIdx++) {
+      const rec = group[segIdx];
       const secPerBeat = 60 / rec.header.bpm;
       const segTokens = parseMusic(rec.text, rec.header);
       const startSec = cumSeconds;
+
+      // 给 segTokens 同时打 cumBeats（用 track 1 统一累计，其他轨道跟它对齐）
+      const isMainTrack = (trackId === '1' || Object.keys(trackGroups)[0] === trackId);
+      if (isMainTrack) {
+        // 主轨道：自己累计
+        let localCumBeats = cumBeats;
+        for (const tok of segTokens) {
+          const b = tok.beats + (tok.extraBeats || 0);
+          tok.cumBeat = localCumBeats;
+          localCumBeats += b;
+        }
+        cumBeats = localCumBeats;
+        cumBeatsBySeg.push({ cumBeatsStart: localCumBeats - segTokens.reduce((s, t) => s + t.beats + (t.extraBeats || 0), 0), cumBeatsEnd: localCumBeats });
+      } else if (cumBeatsBySeg.length > segIdx) {
+        // 其他轨道：对齐到主轨道的同 segIdx 区间
+        let localCumBeats = cumBeatsBySeg[segIdx].cumBeatsStart;
+        for (const tok of segTokens) {
+          const b = tok.beats + (tok.extraBeats || 0);
+          tok.cumBeat = localCumBeats;
+          localCumBeats += b;
+        }
+      }
 
       for (const tok of segTokens) {
         const dur = (tok.beats + (tok.extraBeats || 0)) * secPerBeat;
@@ -534,6 +561,14 @@ function parseAll(text, defaultBPM) {
 
     tracks[trackId] = { tokens, lineTimeline, totalSeconds: cumSeconds };
     if (cumSeconds > globalMaxSeconds) globalMaxSeconds = cumSeconds;
+  }
+
+  // 计算 totalBeats（主轨道的最终 cumBeats）
+  const mainTrackFinal = Object.values(tracks)[0];
+  let globalMaxBeats = 0;
+  if (mainTrackFinal && mainTrackFinal.tokens.length) {
+    const last = mainTrackFinal.tokens[mainTrackFinal.tokens.length - 1];
+    globalMaxBeats = (last.cumBeat || 0) + (last.beats + (last.extraBeats || 0));
   }
 
   // 合并所有轨道的 lineTimeline（用于高亮）
@@ -559,7 +594,74 @@ function parseAll(text, defaultBPM) {
     }
   }
 
-  return { tracks, totalSeconds: globalMaxSeconds, allLineTimeline, header: globalHeader, tempoMap };
+  // bpmMeterSegments：按 header (bpm/meter) 变化分段，每段对应绝对秒区间
+  // 用 track 1 的 tokens 累计秒数作为主时间轴（所有轨道 header 共享）
+  const segBpmMeters = [];
+  if (records.length > 0) {
+    const mainTrack = tracks['1'] || tracks[Object.keys(tracks)[0]];
+    // 从 records 里找 header (bpm + meter) 变化点
+    let lastKey = '';
+    let segStartLineIdx = 0;
+    for (let i = 0; i < records.length; i++) {
+      const r = records[i];
+      const key = `${r.header.bpm}/${r.header.meter[0]}/${r.header.meter[1]}`;
+      if (i === 0) { lastKey = key; segStartLineIdx = r.lineIdx; continue; }
+      if (key !== lastKey) {
+        segBpmMeters.push({
+          startLineIdx: segStartLineIdx,
+          endLineIdx: r.lineIdx - 1,
+          bpm: records[i - 1].header.bpm,
+          meter: records[i - 1].header.meter,
+        });
+        lastKey = key; segStartLineIdx = r.lineIdx;
+      }
+    }
+    segBpmMeters.push({
+      startLineIdx: segStartLineIdx,
+      endLineIdx: records[records.length - 1].lineIdx,
+      bpm: records[records.length - 1].header.bpm,
+      meter: records[records.length - 1].header.meter,
+    });
+
+    // 把 lineIdx 边界转换成秒和拍：用 mainTrack.tokens 的 lineIdx 对应关系
+    if (mainTrack && mainTrack.tokens.length) {
+      const segsWithBounds = [];
+      let cumSec = 0;
+      for (const tok of mainTrack.tokens) {
+        const tokStartSec = cumSec;
+        cumSec += tok.seconds || 0;
+        const tokEndBeat = (tok.cumBeat || 0) + (tok.beats + (tok.extraBeats || 0));
+        // 找到这个 token 属于哪个 seg
+        for (const s of segBpmMeters) {
+          if (tok.lineIdx >= s.startLineIdx && tok.lineIdx <= s.endLineIdx) {
+            const last = segsWithBounds[segsWithBounds.length - 1];
+            if (!last || last.bpm !== s.bpm || last.meter[0] !== s.meter[0] || last.meter[1] !== s.meter[1]) {
+              segsWithBounds.push({ startSec: tokStartSec, endSec: cumSec, startBeat: tok.cumBeat || 0, endBeat: tokEndBeat, bpm: s.bpm, meter: s.meter.slice() });
+            } else {
+              last.endSec = cumSec;
+              last.endBeat = tokEndBeat;
+            }
+            break;
+          }
+        }
+      }
+      if (segsWithBounds.length && segsWithBounds[segsWithBounds.length - 1].endSec < globalMaxSeconds) {
+        segsWithBounds[segsWithBounds.length - 1].endSec = globalMaxSeconds;
+      }
+      if (segsWithBounds.length && segsWithBounds[segsWithBounds.length - 1].endBeat < globalMaxBeats) {
+        segsWithBounds[segsWithBounds.length - 1].endBeat = globalMaxBeats;
+      }
+      return { tracks, totalSeconds: globalMaxSeconds, totalBeats: globalMaxBeats, allLineTimeline, header: globalHeader, tempoMap, bpmMeterSegments: segsWithBounds };
+    }
+  }
+
+  // 简单 fallback：没有 records 时（空输入），给一个单段
+  let fbTotalBeats = 0;
+  const fbMain = Object.values(tracks)[0];
+  if (fbMain && fbMain.tokens.length) {
+    fbTotalBeats = fbMain.tokens.reduce((s, t) => s + t.beats + (t.extraBeats || 0), 0);
+  }
+  return { tracks, totalSeconds: globalMaxSeconds, totalBeats: fbTotalBeats, allLineTimeline, header: globalHeader, tempoMap, bpmMeterSegments: [{ startSec: 0, endSec: globalMaxSeconds, startBeat: 0, endBeat: fbTotalBeats, bpm: globalHeader.bpm, meter: globalHeader.meter.slice() }] };
 }
 
 // ============ MIDI 导出 ============
@@ -800,7 +902,7 @@ function playNote(freq, startTime, duration, trackGain) {
   }
 }
 
-function playMultiTrack(tracks, allLineTimeline, totalSeconds) {
+function playMultiTrack(tracks, allLineTimeline, totalSeconds, bpmMeterSegments) {
   initAudio();
   if (audioCtx.state === 'suspended') audioCtx.resume();
   stopRequested = false;
@@ -835,7 +937,7 @@ function playMultiTrack(tracks, allLineTimeline, totalSeconds) {
       }
     }
     startHighlightLoop(allLineTimeline, now);
-    startPianoRollScrolling(now);
+    startPianoRollScrolling(now, bpmMeterSegments);
 
     const totalMs = totalSeconds * 1000;
     currentTimer = setTimeout(() => {
@@ -977,7 +1079,7 @@ function stopHighlightLoop() {
 
 // ============ 钢琴卷帘 ============
 const PR_KEYBOARD_W = 130;
-const PR_PX_PER_SEC = 100;
+const PR_PX_PER_BEAT = 80;
 const PR_TRACK_COLORS = ['#e94560', '#00cec9', '#f39c12', '#a29bfe', '#00b894', '#ff7675', '#74b9ff', '#fd79a8'];
 let prScrollRAF = null;
 let prScrollStartTime = 0;
@@ -987,16 +1089,17 @@ function preparePianoRollData(tracks, filterId = 0) {
   const notes = [];
   for (const trackId in tracks) {
     const id = parseInt(trackId);
-    if (filterId !== 0 && id !== filterId) continue; // 过滤指定轨道（0 = 全部）
-    let cumSec = 0;
+    if (filterId !== 0 && id !== filterId) continue;
     for (const tok of tracks[trackId].tokens) {
-      const startSec = cumSec;
-      cumSec += tok.seconds || 0;
       if (tok.type === 'note') {
-        notes.push({ midi: tok.midi, startSec, endSec: cumSec, trackId: id });
+        const startBeat = tok.cumBeat || 0;
+        const durBeat = tok.beats + (tok.extraBeats || 0);
+        notes.push({ midi: tok.midi, startBeat, endBeat: startBeat + durBeat, trackId: id });
       } else if (tok.type === 'chord') {
+        const startBeat = tok.cumBeat || 0;
+        const durBeat = tok.beats + (tok.extraBeats || 0);
         for (const n of tok.notes) {
-          notes.push({ midi: n.midi, startSec, endSec: cumSec, trackId: id });
+          notes.push({ midi: n.midi, startBeat, endBeat: startBeat + durBeat, trackId: id });
         }
       }
     }
@@ -1004,8 +1107,8 @@ function preparePianoRollData(tracks, filterId = 0) {
   return notes;
 }
 
-function renderPianoRoll(notes, totalSeconds, opts = {}) {
-  const { meter = [4, 4], bpm = 120 } = opts;
+function renderPianoRoll(notes, totalBeats, opts = {}) {
+  const { header, bpmMeterSegments } = opts;
   const wrap = document.getElementById('prWrap');
   const keysCanvas = document.getElementById('prKeys');
   const notesCanvas = document.getElementById('prNotes');
@@ -1034,7 +1137,7 @@ function renderPianoRoll(notes, totalSeconds, opts = {}) {
   const KEY_H = Math.max(4, Math.floor((wrapHeight - 20) / noteCount));
   const contentHeight = KEY_H * noteCount + 20;
   const KEYBOARD_W = PR_KEYBOARD_W;
-  const notesW = Math.ceil(totalSeconds * PR_PX_PER_SEC) + 600;
+  const notesW = Math.ceil(totalBeats * PR_PX_PER_BEAT) + 600;
   const gridW = notesW;
 
   const dpr = window.devicePixelRatio || 1;
@@ -1049,7 +1152,6 @@ function renderPianoRoll(notes, totalSeconds, opts = {}) {
   kctx.clearRect(0, 0, KEYBOARD_W, contentHeight);
   const WHITE_PITCH = new Set([0, 2, 4, 5, 7, 9, 11]);
 
-  // 先画白键（整条）
   for (let midi = minMidi; midi <= maxMidi; midi++) {
     if (!WHITE_PITCH.has(midi % 12)) continue;
     const yTop = 10 + (maxMidi - midi) * KEY_H;
@@ -1066,7 +1168,6 @@ function renderPianoRoll(notes, totalSeconds, opts = {}) {
     }
   }
 
-  // 黑键：和白键一样大，整行绘制
   for (let midi = minMidi; midi <= maxMidi; midi++) {
     if (WHITE_PITCH.has(midi % 12)) continue;
     const yTop = 10 + (maxMidi - midi) * KEY_H;
@@ -1077,10 +1178,11 @@ function renderPianoRoll(notes, totalSeconds, opts = {}) {
     kctx.strokeRect(0, yTop, KEYBOARD_W, KEY_H - 1);
   }
 
-  // ========== 时间网格 ==========
+  // ========== 时间网格（**横轴单位：拍**，BPM 只影响滚动速度，不影响网格位置） ==========
   const gctx = gridCanvas.getContext('2d');
   gctx.clearRect(0, 0, gridW, contentHeight);
-  // 横向：每个音高一条细灰线
+
+  // 横向音高线
   gctx.strokeStyle = 'rgba(255,255,255,0.06)';
   gctx.lineWidth = 1;
   for (let midi = minMidi; midi <= maxMidi; midi++) {
@@ -1088,35 +1190,60 @@ function renderPianoRoll(notes, totalSeconds, opts = {}) {
     gctx.beginPath(); gctx.moveTo(0, yTop); gctx.lineTo(gridW, yTop); gctx.stroke();
   }
 
-  // 纵向拍线 + 小节线（**拍号感知**）
-  const beatSec = 60 / bpm;
-  const barSec = beatSec * meter[0]; // 每小节秒数 = numerator * 每拍秒
-  // 每 1/2 拍一条细线
-  gctx.strokeStyle = 'rgba(255,255,255,0.08)';
-  for (let sec = 0; sec <= totalSeconds + 10; sec += beatSec * 0.5) {
-    const x = sec * PR_PX_PER_SEC;
-    gctx.beginPath(); gctx.moveTo(x, 0); gctx.lineTo(x, contentHeight); gctx.stroke();
-  }
-  // 每小节一条粗线
-  gctx.strokeStyle = 'rgba(255,255,255,0.18)';
-  gctx.lineWidth = 2;
-  for (let sec = 0; sec <= totalSeconds + 10; sec += barSec) {
-    const x = sec * PR_PX_PER_SEC;
-    gctx.beginPath(); gctx.moveTo(x, 0); gctx.lineTo(x, contentHeight); gctx.stroke();
+  // 准备分段数据
+  const segs = (bpmMeterSegments && bpmMeterSegments.length)
+    ? bpmMeterSegments
+    : [{ startSec: 0, endSec: 0, startBeat: 0, endBeat: totalBeats, bpm: (header?.bpm || 120), meter: (header?.meter || [4, 4]) }];
+
+  // 先画半拍细线 + 小节线（**每段自己的拍号**，但横轴固定用拍——网格位置永远对齐）
+  for (const seg of segs) {
+    const halfBeatPx = 0.5 * PR_PX_PER_BEAT;
+    const barBeat = seg.meter[0]; // 每小节的拍数（numerator）
+    const barPx = barBeat * PR_PX_PER_BEAT;
+
+    // 半拍细线
+    gctx.strokeStyle = 'rgba(255,255,255,0.08)';
+    for (let beat = Math.ceil(seg.startBeat * 2) / 2; beat <= seg.endBeat + 0.001; beat += 0.5) {
+      const x = beat * PR_PX_PER_BEAT;
+      gctx.beginPath(); gctx.moveTo(x, 0); gctx.lineTo(x, contentHeight); gctx.stroke();
+    }
+    // 小节线（粗线）：从 seg.startBeat 对齐到 barBeat 边界
+    gctx.strokeStyle = 'rgba(255,255,255,0.18)';
+    gctx.lineWidth = 2;
+    const firstBarBeat = Math.ceil(seg.startBeat / barBeat) * barBeat;
+    for (let beat = firstBarBeat; beat <= seg.endBeat + 0.001; beat += barBeat) {
+      const x = beat * PR_PX_PER_BEAT;
+      gctx.beginPath(); gctx.moveTo(x, 0); gctx.lineTo(x, contentHeight); gctx.stroke();
+    }
   }
 
-  // ========== 音符矩形 ==========
+  // 段分割竖线（header 切换标记）+ BPM 标注
+  gctx.lineWidth = 2;
+  gctx.strokeStyle = 'rgba(233,69,96,0.55)';
+  gctx.fillStyle = 'rgba(233,69,96,0.9)';
+  gctx.font = 'bold 10px sans-serif';
+  gctx.textAlign = 'left';
+  for (let i = 1; i < segs.length; i++) {
+    const x = segs[i].startBeat * PR_PX_PER_BEAT;
+    gctx.beginPath(); gctx.moveTo(x, 0); gctx.lineTo(x, contentHeight); gctx.stroke();
+    const label = `${segs[i].bpm} BPM ${segs[i].meter[0]}/${segs[i].meter[1]}`;
+    gctx.fillText(label, x + 3, 14);
+  }
+  if (segs.length > 0) {
+    gctx.fillText(`${segs[0].bpm} BPM ${segs[0].meter[0]}/${segs[0].meter[1]}`, 3, 14);
+  }
+
+  // ========== 音符矩形（**横轴用拍，天然正确**） ==========
   const nctx = notesCanvas.getContext('2d');
   nctx.clearRect(0, 0, notesW, contentHeight);
   for (const n of notes) {
-    const x = n.startSec * PR_PX_PER_SEC;
-    const w = Math.max(2, (n.endSec - n.startSec) * PR_PX_PER_SEC);
+    const x = n.startBeat * PR_PX_PER_BEAT;
+    const w = Math.max(2, (n.endBeat - n.startBeat) * PR_PX_PER_BEAT);
     const yTop = 10 + (maxMidi - n.midi) * KEY_H;
     const color = PR_TRACK_COLORS[(n.trackId - 1) % PR_TRACK_COLORS.length];
     nctx.fillStyle = color;
     roundRect(nctx, x, yTop + 1, w, KEY_H - 2, Math.min(3, KEY_H / 3));
     nctx.fill();
-    // 顶部高光
     nctx.fillStyle = 'rgba(255,255,255,0.28)';
     roundRect(nctx, x, yTop + 1, w, Math.max(1, KEY_H * 0.25), Math.min(3, KEY_H / 3));
     nctx.fill();
@@ -1140,17 +1267,40 @@ function roundRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-function setPianoRollScroll(elapsed) {
+function setPianoRollScroll(offsetPx) {
   const notesCanvas = document.getElementById('prNotes');
   const gridCanvas = document.getElementById('prGrid');
-  const offset = elapsed * PR_PX_PER_SEC;
-  const val = `translateX(${-offset}px)`;
+  const val = `translateX(${-offsetPx}px)`;
   notesCanvas.style.transform = val;
   gridCanvas.style.transform = val;
 }
 
-function startPianoRollScrolling(startAudioTime) {
+// 当前滚动所需的 BPM 分段（在播放前由 btnPlay 注入）
+let prBpmSegments = null;
+
+// 根据 elapsed (秒) + bpmMeterSegments → 当前累计拍数
+function elapsedToBeat(elapsed) {
+  if (!prBpmSegments || prBpmSegments.length === 0) {
+    // 没有分段数据，默认 120 BPM
+    return elapsed * (120 / 60);
+  }
+  // 找 elapsed 落在哪个 seg
+  for (let i = prBpmSegments.length - 1; i >= 0; i--) {
+    const seg = prBpmSegments[i];
+    if (elapsed >= seg.startSec) {
+      // 在这个 seg 内部推进了多少拍
+      const secIntoSeg = Math.min(elapsed, seg.endSec) - seg.startSec;
+      const beatsIntoSeg = secIntoSeg * (seg.bpm / 60);
+      return seg.startBeat + beatsIntoSeg;
+    }
+  }
+  // elapsed 在第一个 seg 之前（理论上不会）
+  return elapsed * (prBpmSegments[0].bpm / 60);
+}
+
+function startPianoRollScrolling(startAudioTime, bpmMeterSegments) {
   stopPianoRollScrolling();
+  prBpmSegments = bpmMeterSegments || null;
   prScrollStartTime = startAudioTime;
   prLastElapsed = -1;
   const loop = () => {
@@ -1158,7 +1308,9 @@ function startPianoRollScrolling(startAudioTime) {
     const elapsed = audioCtx.currentTime - prScrollStartTime;
     if (elapsed !== prLastElapsed) {
       prLastElapsed = elapsed;
-      setPianoRollScroll(Math.max(0, elapsed));
+      const currentBeat = elapsedToBeat(elapsed);
+      const scrollPx = currentBeat * PR_PX_PER_BEAT;
+      setPianoRollScroll(Math.max(0, scrollPx));
     }
     prScrollRAF = requestAnimationFrame(loop);
   };
@@ -1172,13 +1324,11 @@ function stopPianoRollScrolling() {
   setPianoRollScroll(0);
 }
 
-function buildAndRenderPianoRoll(tracks, totalSeconds, header, filterId) {
+function buildAndRenderPianoRoll(tracks, totalSeconds, totalBeats, header, filterId, bpmMeterSegments) {
   const sel = document.getElementById('prTrackFilter');
   const fid = filterId !== undefined ? filterId : (sel ? parseInt(sel.value) || 0 : 0);
   const notes = preparePianoRollData(tracks, fid);
-  const opts = {};
-  if (header) { opts.meter = header.meter; opts.bpm = header.bpm; }
-  renderPianoRoll(notes, totalSeconds, opts);
+  renderPianoRoll(notes, totalBeats, { header, bpmMeterSegments });
 }
 
 function populatePrTrackFilter(tracks) {
@@ -1210,7 +1360,7 @@ document.addEventListener('change', (e) => {
   if (!text) return;
   try {
     const r = parseAll(text, 120);
-    buildAndRenderPianoRoll(r.tracks, r.totalSeconds, r.header);
+    buildAndRenderPianoRoll(r.tracks, r.totalSeconds, r.totalBeats, r.header, undefined, r.bpmMeterSegments);
   } catch(e) {}
 });
 
@@ -1316,6 +1466,48 @@ T2
 5,/ 5,// 5,// 5,// 5,// 1,/ 2,/ 4,/ 4,// 4,// 4,// 4,// b1,// b1,// b1,// 1,//
 1,// 1,// 1,// 1,// 2,/ 7,/ 1,/ 2,/ 4,/ 0.`
   },
+  { name: 'simple2', content: `1=Cmin 4/4 100
+1 1/ 2/ 3/ 4/ 3/ 2/
+1/ 2/ 3/ 4/ 5-
+6/ 5/ 4/ 5/ 6 5/ 4/
+3/ 2/ 1/ 3/ 2/ 5,/ 5,`
+  },
+  {
+    name: 'simple3', content: `1=Ddor 4/4 92
+T1
+1 2 3 4 3 2 1- 
+5/ 4/ 3/ 2/ 1 2 3- 
+6 5 4 3 2/ 3/ 4 5 
+(1'7 6 5) 4- 0-
+T2
+[1,3,5,]-- [1,3,5,]--
+[4,6,1,]-- [4,6,1,]--
+[5,7,2,]-- [5,7,2,]--
+[1,3,5,]--- 0-
+
+1=Ephr 4/4 138
+T1
+1// 1// 1// 1// 2// 2// 3/ 1/
+2 1 7, 1 2- 
+3// 3// 4// 4// 5// 5// 6/ 5/
+4 3 2 1 1--- 
+T2
+[1,3,5,]// [1,3,5,]// [1,3,5,]// [1,3,5,]//
+[1,b3,5,]-- [1,b3,5,]--
+[1,3,5,]// [1,3,5,]// [1,3,5,]// [1,3,5,]//
+[1,b3,5,]--- 
+
+1=Amin 4/4 66
+T1
+3- 2- 1- 0 
+5- 4- 3- 0
+(3 2 1) 2- 1---
+T2
+[1,3,5,]--- 
+[4,6,1,]--- 
+[1,3,5,]--- 
+[1,3,5,]---`
+  },
 ];
 let currentSampleIdx = -1;
 
@@ -1346,7 +1538,7 @@ function loadSampleByIndex(idx) {
       const r = parseAll(text, 120);
       rebuildTrackControls(r.tracks);
       populatePrTrackFilter(r.tracks);
-      buildAndRenderPianoRoll(r.tracks, r.totalSeconds, r.header);
+      buildAndRenderPianoRoll(r.tracks, r.totalSeconds, r.totalBeats, r.header, undefined, r.bpmMeterSegments);
     } catch(e) {}
   }
   updateStatus(`📝 示例 ${idx + 1}/${samples.length}：${s.name}`, 'info');
@@ -1371,14 +1563,14 @@ document.getElementById('btnPlay').addEventListener('click', () => {
     if (totalNotes === 0) { updateStatus('未能解析出任何音符，请检查输入格式', 'error'); return; }
     rebuildTrackControls(result.tracks);
     populatePrTrackFilter(result.tracks);
-    buildAndRenderPianoRoll(result.tracks, result.totalSeconds, result.header);
+    buildAndRenderPianoRoll(result.tracks, result.totalSeconds, result.totalBeats, result.header, undefined, result.bpmMeterSegments);
     initAudio(); initVisualizer();
     if (vizRAF) cancelAnimationFrame(vizRAF);
     updateVisualizer();
     isPlaying = true;
     const modeName = result.header.mode;
     updateStatus(`正在播放 1=${result.header.root}${modeName} ${result.header.meter[0]}/${result.header.meter[1]} ${result.header.bpm}BPM · ${trackCount} 轨道 · ${totalNotes} 事件...`, 'playing');
-    playMultiTrack(result.tracks, result.allLineTimeline, result.totalSeconds);
+    playMultiTrack(result.tracks, result.allLineTimeline, result.totalSeconds, result.bpmMeterSegments);
   } catch(e) { updateStatus('解析错误: ' + e.message, 'error'); }
 });
 document.getElementById('btnStop').addEventListener('click', () => { stopPlayback(); updateStatus('已停止', 'info'); });
@@ -1391,7 +1583,7 @@ document.getElementById('btnSample').addEventListener('click', () => {
       const r = parseAll(text, 120);
       rebuildTrackControls(r.tracks);
       populatePrTrackFilter(r.tracks);
-      buildAndRenderPianoRoll(r.tracks, r.totalSeconds, r.header);
+      buildAndRenderPianoRoll(r.tracks, r.totalSeconds, r.totalBeats, r.header, undefined, r.bpmMeterSegments);
     } catch(e) {}
   }
 });
