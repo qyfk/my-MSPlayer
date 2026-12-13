@@ -553,6 +553,8 @@ function parseAll(text, defaultBPM) {
         cumSeconds += dur;
         tok.seconds = dur;
         tok.lineIdx = rec.lineIdx;
+        tok.headerBpm = rec.header.bpm;
+        tok.headerMeter = rec.header.meter.slice();
         tok.trackId = parseInt(trackId);
         tokens.push(tok);
       }
@@ -579,19 +581,25 @@ function parseAll(text, defaultBPM) {
     }
   }
 
-  // tempoMap：粗略按 records 记录 BPM 变化点
-  let tempoMap = [];
-  let cumBeatsRef = 0;
-  let lastBpm = records[0].header.bpm;
-  tempoMap.push({ cumBeats: cumBeatsRef, bpm: lastBpm });
-  for (const r of records) {
-    const segTokens = parseMusic(r.text, r.header);
-    const beats = segTokens.reduce((s, t) => s + t.beats + (t.extraBeats || 0), 0);
-    cumBeatsRef += beats;
-    if (r.header.bpm !== lastBpm) {
-      lastBpm = r.header.bpm;
-      tempoMap.push({ cumBeats: cumBeatsRef, bpm: lastBpm });
+  // tempoMap：用主轨道(T1)的 cumBeat 作为全局拍数参考（BPM 切换是全局的）
+  const mainTrack = tracks['1'] || tracks[Object.keys(tracks)[0]];
+  const tempoMap = [];
+  if (mainTrack && mainTrack.tokens.length) {
+    let lastBpm = mainTrack.tokens[0].headerBpm || records[0].header.bpm;
+    tempoMap.push({ cumBeats: 0, bpm: lastBpm });
+    for (const tok of mainTrack.tokens) {
+      const tokBpm = tok.headerBpm;
+      if (tokBpm !== undefined && tokBpm !== lastBpm) {
+        lastBpm = tokBpm;
+        const beat = tok.cumBeat || 0;
+        if (beat > tempoMap[tempoMap.length - 1].cumBeats) {
+          tempoMap.push({ cumBeats: beat, bpm: lastBpm });
+        }
+      }
     }
+  } else {
+    // fallback
+    tempoMap.push({ cumBeats: 0, bpm: records[0].header.bpm });
   }
 
   // bpmMeterSegments：按 header (bpm/meter) 变化分段，每段对应绝对秒区间
@@ -787,32 +795,60 @@ function exportCurrentToMIDI() {
     const totalNotes = trackIds.reduce((s, id) => s + result.tracks[id].tokens.length, 0);
     if (totalNotes === 0) { updateStatus('未能解析出任何音符', 'error'); return; }
 
-    // ========== 1. Tempo/拍号（conductor track 专用） ==========
-    // 用 T1 的时间轴作为全局 beats 参考（BPM 切换是全局的）
-    let cumBeatsRef = 0;
+    // ========== 1. Tempo + Time Signature（conductor track 专用） ==========
     const conductorEvents = [];
-    // 先写 Time Signature meta event（拍号），放在 tick=0
-    conductorEvents.push({ tick: 0, type: 'timesig', num: result.header.meter[0], den: result.header.meter[1] });
-    // Tempo meta events：过滤相邻重复 BPM
-    const filteredTempo = [];
-    for (const te of result.tempoMap) {
-      const last = filteredTempo[filteredTempo.length - 1];
-      if (!last || last.bpm !== te.bpm) filteredTempo.push(te);
+    // 过滤 BPM 相邻重复，同时用主轨道 T1 的 token 累积拍数（全局对齐）
+    const mainTok = (result.tracks['1'] || result.tracks[trackIds[0]]).tokens;
+
+    // Time Signature 切换（从 headerMeter 变化检测）
+    let lastMeter = null;
+    for (const tok of mainTok) {
+      const m = tok.headerMeter;
+      if (m && (!lastMeter || m[0] !== lastMeter[0] || m[1] !== lastMeter[1])) {
+        const beat = tok.cumBeat || 0;
+        const tick = Math.round(beat * MIDI_PPQN);
+        // 同一个 tick 只保留第一次 timesig（t=0 时初始拍号，之后遇到变化才加）
+        const lastAtSameTick = conductorEvents.find(e => e.tick === tick && e.type === 'timesig');
+        if (!lastAtSameTick) {
+          conductorEvents.push({ tick, type: 'timesig', num: m[0], den: m[1] });
+        }
+        lastMeter = m;
+      }
     }
-    for (const te of filteredTempo) {
-      conductorEvents.push({ tick: Math.round(te.cumBeats * MIDI_PPQN), type: 'tempo', bpm: te.bpm });
+    // 如果 conductorEvents 里没有 tick=0 的 timesig，补一个
+    if (!conductorEvents.some(e => e.tick === 0 && e.type === 'timesig')) {
+      conductorEvents.push({ tick: 0, type: 'timesig', num: result.header.meter[0], den: result.header.meter[1] });
     }
 
-    // ========== 2. 每轨独立 events ==========
-    const trackEventsMap = {}; // trackId -> [{ tick, type, midi, vel }, ...]
+    // Tempo meta events
+    let lastBpm = null;
+    for (const tok of mainTok) {
+      const bpm = tok.headerBpm;
+      if (bpm !== undefined && bpm !== lastBpm) {
+        const beat = tok.cumBeat || 0;
+        const tick = Math.round(beat * MIDI_PPQN);
+        const lastAtSameTick = conductorEvents.find(e => e.tick === tick && e.type === 'tempo');
+        if (!lastAtSameTick) {
+          conductorEvents.push({ tick, type: 'tempo', bpm });
+        }
+        lastBpm = bpm;
+      }
+    }
+    if (conductorEvents.filter(e => e.type === 'tempo').length === 0) {
+      conductorEvents.push({ tick: 0, type: 'tempo', bpm: result.header.bpm });
+    }
+
+    // ========== 2. 每轨独立 events（**直接用 tok.cumBeat 全局对齐**） ==========
+    const trackEventsMap = {};
     let globalMaxTick = 0;
     for (const id of trackIds) {
       const evs = [];
-      let cumBeats = 0;
-      for (const tok of result.tracks[id].tokens) {
-        const startTick = Math.round(cumBeats * MIDI_PPQN);
-        cumBeats += tok.beats + (tok.extraBeats || 0);
-        const endTick = Math.round(cumBeats * MIDI_PPQN);
+      const toks = result.tracks[id].tokens;
+      for (const tok of toks) {
+        const beat = tok.cumBeat || 0;
+        const dur = tok.beats + (tok.extraBeats || 0);
+        const startTick = Math.round(beat * MIDI_PPQN);
+        const endTick = Math.round((beat + dur) * MIDI_PPQN);
         globalMaxTick = Math.max(globalMaxTick, endTick);
         if (tok.type === 'note') {
           evs.push({ tick: startTick, type: 'on', midi: tok.midi, vel: 100 });
@@ -1507,6 +1543,13 @@ T2
 [4,6,1,]--- 
 [1,3,5,]--- 
 [1,3,5,]---`
+  },
+  {
+    name: 'Tale Of A Cruel World', content: `1=Cmin 4/4 66
+1- 6 5 5-- 5 1'- 1' 3' 2' 7- 4,/ 3,/
+b2, 1' 7 6 5- 4 5 1'- 6 1' 1'- 2'-
+3- 6 5 5-- 5 1'- 1' 3' 4' 7- 6,/ 5,/
+4, 3' 2' 1' 1' 5- 1'/ 2'/ 3'. 3'/ 2' 1' 1'- 2'-`
   },
 ];
 let currentSampleIdx = -1;
